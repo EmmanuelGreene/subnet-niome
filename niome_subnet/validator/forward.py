@@ -329,7 +329,6 @@ async def forward(self):
         self (:obj:`bittensor.neuron.Neuron`): The neuron object which contains all the necessary state for the validator.
 
     """
-    bt.logging.debug(f"block {self.block}")
     try:
         if BURNING_RATE == 1.0 and not self.is_validating:
             self.is_validating = True
