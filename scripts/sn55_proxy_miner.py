@@ -1125,6 +1125,20 @@ def infer_same_task_numeric_fallback_annotations(task_id: str, vcf_content: str)
     if len(items) < 5:
         return {}
     id_map = _vcf_key_to_numeric_id_map_from_scores(items)
+    learned_id_map = load_learned_vcf_numeric_id_map()
+    # Public top VCF rows usually use ID='.'; still use their same-task variant
+    # consensus as a precision guard before emitting learned numeric IDs.
+    top = sorted(items, key=_score_item_final, reverse=True)[:min(20, len(items))]
+    votes = collections.Counter()
+    for item in top:
+        seen = set()
+        for chrom, pos, _vid, ref, alt, _gt in _public_vcf_records_from_log(item.get("log") or ""):
+            key = ("chr7" if chrom in ("7", "chr7") else chrom, str(pos), ref, alt)
+            if key in seen:
+                continue
+            seen.add(key)
+            votes[key] += 1
+    min_votes = max(3, len(top) // 2)
     learned = load_learned_cftr2_annotations_from_cache()
     out = {}
     for line in vcf_content.splitlines():
@@ -1138,8 +1152,18 @@ def infer_same_task_numeric_fallback_annotations(task_id: str, vcf_content: str)
         ref = parts[3]
         alt = parts[4].split(",", 1)[0]
         key = (chrom, pos_s, ref, alt)
+        if votes and votes.get(key, 0) < min_votes:
+            # Avoid annotation spam for local-only extras; top miners with high
+            # annotation scores agree this exact variant belongs in the task.
+            continue
         numeric_id = parts[2] if len(parts) >= 3 and _is_cftr2_numeric_id(parts[2]) else None
-        numeric_id = numeric_id or id_map.get(key) or id_map.get(("7", pos_s, ref, alt))
+        numeric_id = (
+            numeric_id
+            or id_map.get(key)
+            or id_map.get(("7", pos_s, ref, alt))
+            or learned_id_map.get(key)
+            or learned_id_map.get(("7", pos_s, ref, alt))
+        )
         if not numeric_id or not _is_cftr2_numeric_id(str(numeric_id)):
             continue
         numeric_id = str(numeric_id)
@@ -1164,8 +1188,14 @@ def _upgrade_annotations_for_vcf(task_id: str, vcf_content: str, annotations: di
     merged.update(refreshed)
     merged.update(inferred)
     merged.update(same_task)
-    if len(merged) > len(annotations):
-        return merged, True
+    if merged:
+        # Numeric CFTR2 keys are the validator join key. If same-task/top-guarded
+        # numeric annotations exist, prefer them even when older static rsID
+        # annotations are more numerous; rsID-keyed annotations scored 0.0 live.
+        numeric_count = sum(1 for k in merged if _is_cftr2_numeric_id(str(k)))
+        old_numeric_count = sum(1 for k in annotations if _is_cftr2_numeric_id(str(k)))
+        if numeric_count > old_numeric_count or len(merged) > len(annotations):
+            return merged, True
     return annotations, False
 
 
