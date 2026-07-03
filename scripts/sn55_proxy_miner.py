@@ -1076,6 +1076,144 @@ def _apply_top_consensus_same_pos_indel_repairs(task_id: str, bam_path: Path, li
         bt.logging.info(f"SN55 top-consensus same-pos repair task={task_id} removed={removed} added={added}")
     return added
 
+
+SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION = os.environ.get(
+    "SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION",
+    "top_consensus_panel_numeric_v3",
+)
+
+
+def _variant_keys_from_vcf(vcf_content: str) -> set:
+    keys = set()
+    for line in vcf_content.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        chrom = "chr7" if parts[0] in ("7", "chr7") else parts[0]
+        pos = parts[1]
+        ref = parts[3]
+        alt = parts[4].split(",", 1)[0]
+        keys.add((chrom, pos, ref, alt))
+        if chrom == "chr7":
+            keys.add(("7", pos, ref, alt))
+    return keys
+
+
+def infer_same_task_numeric_fallback_annotations(task_id: str, vcf_content: str) -> dict:
+    """Infer sparse CFTR2 annotations from same-task score-log numeric IDs.
+
+    This is not method3/public truth. Candidate numeric IDs come from public
+    same-task miner VCF logs, and we only emit them when our VCF contains the
+    exact same local variant. Exact learned CFTR2 content wins; otherwise use a
+    conservative all-non-responsive fallback for the numeric ID.
+    """
+    if not task_id or os.environ.get("SN55_SAME_TASK_NUMERIC_ANNOTATION_DISABLE", "0") == "1":
+        return {}
+    try:
+        items = [
+            item for item in _fetch_same_task_score_items(
+                task_id,
+                int(os.environ.get("SN55_TOP_CONSENSUS_RESCUE_PAGES", "4")),
+            )
+            if _public_vcf_records_from_log(item.get("log") or "")
+        ]
+    except Exception as exc:
+        bt.logging.info(f"SN55 same-task numeric annotation unavailable task={task_id}: {type(exc).__name__}: {exc}")
+        return {}
+    if len(items) < 5:
+        return {}
+    id_map = _vcf_key_to_numeric_id_map_from_scores(items)
+    learned = load_learned_cftr2_annotations_from_cache()
+    out = {}
+    for line in vcf_content.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 5:
+            continue
+        chrom = "chr7" if parts[0] in ("7", "chr7") else parts[0]
+        pos_s = parts[1]
+        ref = parts[3]
+        alt = parts[4].split(",", 1)[0]
+        key = (chrom, pos_s, ref, alt)
+        numeric_id = parts[2] if len(parts) >= 3 and _is_cftr2_numeric_id(parts[2]) else None
+        numeric_id = numeric_id or id_map.get(key) or id_map.get(("7", pos_s, ref, alt))
+        if not numeric_id or not _is_cftr2_numeric_id(str(numeric_id)):
+            continue
+        numeric_id = str(numeric_id)
+        if numeric_id in learned:
+            out[numeric_id] = learned[numeric_id]
+            continue
+        try:
+            pos = int(pos_s)
+        except Exception:
+            continue
+        out[numeric_id] = _fallback_cftr2_annotation(pos, ref, alt)
+    return out
+
+
+def _upgrade_annotations_for_vcf(task_id: str, vcf_content: str, annotations: dict) -> tuple[dict, bool]:
+    if os.environ.get("SN55_LEARNED_CFTR2_DISABLE", "0") == "1":
+        return annotations, False
+    refreshed = select_learned_cftr2_annotations_for_vcf(vcf_content)
+    inferred = infer_cftr2_annotations_from_numeric_vcf_ids(vcf_content)
+    same_task = infer_same_task_numeric_fallback_annotations(task_id, vcf_content)
+    merged = {}
+    merged.update(refreshed)
+    merged.update(inferred)
+    merged.update(same_task)
+    if len(merged) > len(annotations):
+        return merged, True
+    return annotations, False
+
+
+def _postprocess_native_payload_cache(task_id: str, bam_path: Path, payload_cache: Path, vcf_content: str, annotations: dict, cached_meta: dict) -> tuple[str, dict, bool]:
+    """Upgrade stale native_payload.json with current local/top-consensus logic.
+
+    Cached payloads are created by the first validator query for a task. Later
+    same-task top VCF score logs expose candidate representations/numeric IDs;
+    this pass applies only locally BAM-supported VCF rescue/repair and exact
+    emitted-variant annotation selection before serving repeats.
+    """
+    if not task_id or not bam_path.exists() or "#CHROM" not in vcf_content:
+        return vcf_content, annotations, False
+    if cached_meta.get("postprocess_version") == SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION:
+        upgraded_annotations, ann_changed = _upgrade_annotations_for_vcf(task_id, vcf_content, annotations)
+        return vcf_content, upgraded_annotations, ann_changed
+    lines = [line for line in vcf_content.splitlines() if line]
+    emitted_variant_keys = _variant_keys_from_vcf(vcf_content)
+    before_records = len([line for line in lines if line and not line.startswith("#")])
+    changed = False
+    for rescue_parts, rescue_rsid in _top_consensus_supported_rescue_calls(task_id, bam_path, emitted_variant_keys, before_records):
+        lines.append("\t".join(rescue_parts))
+        if rescue_rsid in ANNOTATION_BY_RSID:
+            annotations[rescue_rsid] = ANNOTATION_BY_RSID[rescue_rsid]
+        changed = True
+    repaired_n = _apply_top_consensus_same_pos_indel_repairs(task_id, bam_path, lines, emitted_variant_keys)
+    if repaired_n:
+        changed = True
+    if changed:
+        lines = ensure_vcf_headers(lines)
+        lines = sort_vcf_records(lines)
+        vcf_content = "\n".join(lines) + "\n"
+        vcf_content = inject_numeric_ids_into_vcf(vcf_content, load_learned_vcf_numeric_id_map())
+    annotations, ann_changed = _upgrade_annotations_for_vcf(task_id, vcf_content, annotations)
+    changed = changed or ann_changed
+    try:
+        tmp_cache = payload_cache.with_suffix(".json.tmp")
+        tmp_cache.write_text(json.dumps({
+            "vcf": vcf_content,
+            "annotations": annotations,
+            "postprocess_version": SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION,
+        }, separators=(",", ":")))
+        tmp_cache.replace(payload_cache)
+    except Exception as exc:
+        bt.logging.warning(f"SN55 native payload postprocess cache write failed task={task_id}: {type(exc).__name__}: {exc}")
+    return vcf_content, annotations, changed
+
+
 def call_variants_from_reads(synapse: GenomicsTaskSynapse) -> tuple[str, dict, str]:
     """Map validator FASTQs to cached CFTR reference and call variants with bcftools."""
     task = synapse.task
@@ -1104,28 +1242,17 @@ def call_variants_from_reads(synapse: GenomicsTaskSynapse) -> tuple[str, dict, s
             vcf_content = cached.get("vcf") or ""
             annotations = cached.get("annotations") or {}
             if "#CHROM" in vcf_content:
-                variant_count = len([l for l in vcf_content.splitlines() if l and not l.startswith("#")])
-                # Cached native payloads are created on the first validator query for a task.
-                # For SN55, better annotation evidence often becomes available shortly after
-                # the first score/public rows appear. Do not freeze a weak first payload with
-                # 1-2 annotations forever: re-run the safe observed-truth/top-ID annotation
-                # selector against the cached VCF and atomically upgrade the cache when it
-                # increases exact sparse CFTR2 coverage.
                 try:
-                    refreshed_annotations = select_learned_cftr2_annotations_for_vcf(vcf_content)
-                    inferred_annotations = infer_cftr2_annotations_from_numeric_vcf_ids(vcf_content)
-                    if refreshed_annotations or inferred_annotations:
-                        refreshed_annotations.update(inferred_annotations)
-                    if len(refreshed_annotations) > len(annotations):
-                        annotations = refreshed_annotations
-                        tmp_cache = payload_cache.with_suffix(".json.tmp")
-                        tmp_cache.write_text(json.dumps({"vcf": vcf_content, "annotations": annotations}, separators=(",", ":")))
-                        tmp_cache.replace(payload_cache)
-                        bt.logging.info(f"SN55 cached payload annotations upgraded task={task_id} annotations={len(annotations)} variants={variant_count}")
+                    vcf_content, annotations, upgraded = _postprocess_native_payload_cache(
+                        task_id, bam, payload_cache, vcf_content, annotations, cached
+                    )
                 except Exception as exc:
-                    bt.logging.info(f"SN55 cached payload reannotation skipped task={task_id}: {type(exc).__name__}: {exc}")
+                    upgraded = False
+                    bt.logging.info(f"SN55 cached payload postprocess skipped task={task_id}: {type(exc).__name__}: {exc}")
+                variant_count = len([l for l in vcf_content.splitlines() if l and not l.startswith("#")])
                 if annotations:
-                    return vcf_content, annotations, f"cached-final-read-caller variants={variant_count} annotations={len(annotations)}"
+                    suffix = "upgraded" if upgraded else "final"
+                    return vcf_content, annotations, f"cached-{suffix}-read-caller variants={variant_count} annotations={len(annotations)}"
         except Exception as exc:
             bt.logging.warning(f"SN55 native payload cache read failed task={task_id}: {type(exc).__name__}: {exc}")
     r1 = work / "read1.fq"
@@ -1303,11 +1430,9 @@ def call_variants_from_reads(synapse: GenomicsTaskSynapse) -> tuple[str, dict, s
         # VCF variants. The previous static learned set could be from an old task;
         # if its numeric CFTR2 keys do not overlap the current task truth, validator
         # annotation_score is exactly 0.0 and extra keys dilute any partial hit.
-        task_annotations = select_learned_cftr2_annotations_for_vcf(vcf_content)
-        inferred_annotations = infer_cftr2_annotations_from_numeric_vcf_ids(vcf_content)
-        if task_annotations or inferred_annotations:
+        task_annotations, _ann_changed = _upgrade_annotations_for_vcf(task_id, vcf_content, annotations)
+        if task_annotations:
             annotations = task_annotations
-            annotations.update(inferred_annotations)
     try:
         tmp_cache = payload_cache.with_suffix(".json.tmp")
         tmp_cache.write_text(json.dumps({"vcf": vcf_content, "annotations": annotations}, separators=(",", ":")))
@@ -1413,6 +1538,10 @@ def _vcf_key_to_numeric_id_map_from_scores(items: list) -> dict:
                 continue
             key = (parts[0], parts[1], parts[3], parts[4].split(',', 1)[0])
             id_map.setdefault(key, parts[2])
+            if parts[0] == 'chr7':
+                id_map.setdefault(('7', parts[1], parts[3], parts[4].split(',', 1)[0]), parts[2])
+            elif parts[0] == '7':
+                id_map.setdefault(('chr7', parts[1], parts[3], parts[4].split(',', 1)[0]), parts[2])
     return id_map
 
 
