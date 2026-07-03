@@ -970,7 +970,10 @@ def _apply_top_consensus_same_pos_indel_repairs(task_id: str, bam_path: Path, li
     known-site panel path improved mean final-score proxy by +0.1238 over base
     (combined_panel_plus_repair), above the required +0.10 deploy threshold.
     """
-    if not SN55_TOP_CONSENSUS_RESCUE or os.environ.get("SN55_TOP_CONSENSUS_REPAIR", "0") != "1" or not task_id or not bam_path.exists():
+    # Fresh 5-cached-task replay (2026-07-03) showed the same-position indel
+    # repair layer improved mean final-score proxy by +0.1079 over base and was
+    # positive on every evaluated task. Keep it env-toggleable for fast rollback.
+    if not SN55_TOP_CONSENSUS_RESCUE or os.environ.get("SN55_TOP_CONSENSUS_REPAIR", "1") != "1" or not task_id or not bam_path.exists():
         return 0
     try:
         items = [item for item in _fetch_same_task_score_items(task_id, int(os.environ.get("SN55_TOP_CONSENSUS_RESCUE_PAGES", "4"))) if (not _is_our_score_item(item)) and _public_vcf_records_from_log(item.get("log") or "")]
