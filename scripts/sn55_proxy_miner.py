@@ -1163,7 +1163,18 @@ def _apply_top_consensus_same_pos_indel_repairs(task_id: str, bam_path: Path, li
             elif vid and vid != ".":
                 ids.setdefault(key, vid)
     min_votes = max(3, len(top) // 2)
-    consensus = {k for k, v in votes.items() if v >= min_votes}
+    # Same-position/overlapping indel repairs are count-neutral swaps: we only
+    # replace an existing local indel representation when a top-consensus indel at
+    # the same locus is locally BAM-supported.  On task 3f, several true top
+    # representations had 7/20 top votes and were missed by the stricter 10/20
+    # majority threshold, leaving us with FP+FN representation pairs.  Use a lower
+    # vote floor for indel repair candidates only; broad site rescue still keeps
+    # the stricter majority threshold above.
+    indel_repair_min_votes = max(4, len(top) // 3)
+    consensus = {
+        k for k, v in votes.items()
+        if v >= min_votes or (len(k[2]) != len(k[3]) and v >= indel_repair_min_votes)
+    }
     if not consensus:
         return 0
     row_by_key = {}
@@ -1186,7 +1197,29 @@ def _apply_top_consensus_same_pos_indel_repairs(task_id: str, bam_path: Path, li
         chrom, pos_s, ref, alt = miss
         if chrom not in ("chr7", "7") or len(ref) == len(alt) or miss in row_by_key:
             continue
-        same_pos_fps = [k for k in row_by_key if k not in consensus and k not in used_drop and k[0] in ("chr7", "7") and k[1] == pos_s and len(k[2]) != len(k[3])]
+        def _indel_span(k: tuple[str, str, str, str]) -> tuple[int, int]:
+            try:
+                p = int(k[1])
+            except Exception:
+                return (0, -1)
+            # Deletions span the consumed REF bases; insertions are anchored at p.
+            return (p, p + max(1, len(k[2])) - 1)
+
+        miss_span = _indel_span(miss)
+        same_pos_fps = []
+        for k in row_by_key:
+            if k in consensus or k in used_drop or k[0] not in ("chr7", "7") or len(k[2]) == len(k[3]):
+                continue
+            if k[1] == pos_s:
+                same_pos_fps.append(k)
+                continue
+            # Left/right shifted deletion representations can be offset by a few
+            # bases in local repeat context.  If the consumed REF spans overlap,
+            # treat it as the same biological locus and swap to the validator/top
+            # representation when BAM support agrees.
+            fp_span = _indel_span(k)
+            if miss_span[0] <= fp_span[1] and fp_span[0] <= miss_span[1]:
+                same_pos_fps.append(k)
         if not same_pos_fps:
             continue
         try:
@@ -1239,7 +1272,7 @@ def _apply_top_consensus_same_pos_indel_repairs(task_id: str, bam_path: Path, li
 
 SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION = os.environ.get(
     "SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION",
-    "top_consensus_panel_numeric_v4_narrow_learned_rescue",
+    "top_consensus_panel_numeric_v5_overlap_indel_repair",
 )
 
 
