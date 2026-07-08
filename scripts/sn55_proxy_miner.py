@@ -231,9 +231,25 @@ SN55_LOW_VAF_RESCUE_MAX = int(os.environ.get("SN55_LOW_VAF_RESCUE_MAX", "3"))
 # variants, and enabling learned rescue recovered +3 TP / +3 annotations in
 # cached-task backtest without FP regression. Cap remains bounded to avoid
 # denominator/FP bloat.
-SN55_LEARNED_VCF_RESCUE_MAX = int(os.environ.get("SN55_LEARNED_VCF_RESCUE_MAX", "8"))
+SN55_LEARNED_VCF_RESCUE_MAX = int(os.environ.get("SN55_LEARNED_VCF_RESCUE_MAX", "0"))
 SN55_LEARNED_VCF_RESCUE_MIN_BASE_VARIANTS = int(os.environ.get("SN55_LEARNED_VCF_RESCUE_MIN_BASE_VARIANTS", "0"))
 SN55_LEARNED_VCF_RESCUE_MAX_VAF = float(os.environ.get("SN55_LEARNED_VCF_RESCUE_MAX_VAF", "0.35"))
+# Broad learned-map scans were too slow/noisy on retained first-wave replays.  Keep
+# the old path available by env override, but default to the two narrower BAM-gated
+# selectors below: learned indels and one-read learned CFTR2 sites.
+SN55_READ_SUPPORT_HOM_MIN_AF = float(os.environ.get("SN55_READ_SUPPORT_HOM_MIN_AF", "0.35"))
+SN55_LEARNED_INDEL_RESCUE = os.environ.get("SN55_LEARNED_INDEL_RESCUE", "1") != "0"
+SN55_LEARNED_INDEL_RESCUE_MAX = int(os.environ.get("SN55_LEARNED_INDEL_RESCUE_MAX", "4"))
+SN55_LEARNED_INDEL_RESCUE_MIN_ALT = int(os.environ.get("SN55_LEARNED_INDEL_RESCUE_MIN_ALT", "1"))
+SN55_LEARNED_INDEL_RESCUE_MIN_AF = float(os.environ.get("SN55_LEARNED_INDEL_RESCUE_MIN_AF", "0.03"))
+SN55_LEARNED_INDEL_RESCUE_MAX_LEN = int(os.environ.get("SN55_LEARNED_INDEL_RESCUE_MAX_LEN", "30"))
+SN55_LEARNED_INDEL_RESCUE_MAX_SCAN_SECONDS = float(os.environ.get("SN55_LEARNED_INDEL_RESCUE_MAX_SCAN_SECONDS", "2.5"))
+SN55_SUPPORTED_LEARNED_SITE_RESCUE = os.environ.get("SN55_SUPPORTED_LEARNED_SITE_RESCUE", "1") != "0"
+SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX = int(os.environ.get("SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX", "2"))
+SN55_SUPPORTED_LEARNED_SITE_RESCUE_MIN_ALT = int(os.environ.get("SN55_SUPPORTED_LEARNED_SITE_RESCUE_MIN_ALT", "1"))
+SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX_ALT = int(os.environ.get("SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX_ALT", "1"))
+SN55_SUPPORTED_LEARNED_SITE_RESCUE_MIN_AF = float(os.environ.get("SN55_SUPPORTED_LEARNED_SITE_RESCUE_MIN_AF", "0.03"))
+SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX_SCAN_SECONDS = float(os.environ.get("SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX_SCAN_SECONDS", "3.5"))
 # Same-task public top-miner consensus is not trusted as a direct answer, but it is
 # valuable as a candidate panel when our local read-caller is clearly under-calling.
 # Every emitted row below is still gated by this task BAM support.
@@ -725,6 +741,150 @@ def _rescue_learned_vcf_map_calls(bam_path: Path, emitted_variant_keys: set) -> 
     return rescued
 
 
+def _rescue_learned_indel_vcf_map_calls(bam_path: Path, emitted_variant_keys: set) -> list[tuple[list[str], str]]:
+    """Emit BAM-supported learned CFTR2 indels missed by bcftools.
+
+    This is the precision-targeted replacement for the old broad learned-map scan:
+    indel only, short allele only, learned numeric-ID prior, and current-task BAM
+    support.  It targets the read-supported cold misses without flooding VCF
+    precision/count penalty.
+    """
+    if not SN55_LEARNED_INDEL_RESCUE or SN55_LEARNED_INDEL_RESCUE_MAX <= 0 or not bam_path.exists():
+        return []
+    try:
+        id_map = load_learned_vcf_numeric_id_map()
+        learned_annotations = load_learned_cftr2_annotations_from_cache()
+        bam = pysam.AlignmentFile(str(bam_path), "rb")
+    except Exception as exc:
+        bt.logging.info(f"SN55 learned-indel rescue unavailable: {type(exc).__name__}: {exc}")
+        return []
+    candidates = []
+    seen = set()
+    for key, numeric_id in id_map.items():
+        chrom, pos_s, ref, alt = key
+        if chrom not in ("chr7", "7") or not str(pos_s).isdigit():
+            continue
+        if len(ref) == len(alt) or not ref or not alt or ref == alt:
+            continue
+        if max(len(ref), len(alt)) > SN55_LEARNED_INDEL_RESCUE_MAX_LEN:
+            continue
+        norm_key = ("chr7", str(pos_s), ref, alt)
+        if norm_key in seen or norm_key in emitted_variant_keys or ("7", str(pos_s), ref, alt) in emitted_variant_keys:
+            continue
+        seen.add(norm_key)
+        candidates.append(((1 if str(numeric_id) in learned_annotations else 0, -max(len(ref), len(alt))), norm_key, str(numeric_id)))
+    scan_started = time.time()
+    hits = []
+    scanned = 0
+    try:
+        for _pri, (chrom, pos_s, ref, alt), numeric_id in sorted(candidates, reverse=True):
+            scanned += 1
+            if SN55_LEARNED_INDEL_RESCUE_MAX_SCAN_SECONDS > 0 and scanned % 50 == 0 and (time.time() - scan_started) >= SN55_LEARNED_INDEL_RESCUE_MAX_SCAN_SECONDS:
+                bt.logging.info(f"SN55 learned-indel rescue scan capped scanned={scanned}/{len(candidates)} hits={len(hits)} elapsed={time.time()-scan_started:.2f}s")
+                break
+            pos = int(pos_s)
+            if not (CFTR_REGION_START <= pos <= CFTR_REGION_END):
+                continue
+            support = _support_vcf_candidate_from_bam(bam, "chr7", pos, ref, alt)
+            depth = int(support.get("depth", 0) or 0)
+            alt_n = int(support.get("alt", 0) or 0)
+            af = float(support.get("af", 0.0) or 0.0)
+            if depth < 5 or alt_n < SN55_LEARNED_INDEL_RESCUE_MIN_ALT or af < SN55_LEARNED_INDEL_RESCUE_MIN_AF:
+                continue
+            priority = (alt_n, af, 1 if numeric_id in learned_annotations else 0, -depth, -max(len(ref), len(alt)))
+            hits.append((priority, pos, ref, alt, numeric_id, support))
+    finally:
+        try:
+            bam.close()
+        except Exception:
+            pass
+    rescued = []
+    for _priority, pos, ref, alt, numeric_id, support in sorted(hits, reverse=True):
+        if len(rescued) >= SN55_LEARNED_INDEL_RESCUE_MAX:
+            break
+        key = ("chr7", str(pos), ref, alt)
+        if key in emitted_variant_keys:
+            continue
+        gt = "1/1" if float(support.get("af", 0.0) or 0.0) >= SN55_READ_SUPPORT_HOM_MIN_AF else "0/1"
+        info = f"DP={support.get('depth',0)};LVAF={support.get('alt',0)}/{support.get('depth',0)};RESCUE=learned_cftr2_indel"
+        parts = ["chr7", str(pos), numeric_id, ref, alt, "12", "PASS", info, "GT", gt]
+        rescued.append((parts, numeric_id))
+        emitted_variant_keys.add(key)
+        bt.logging.info(f"SN55 learned-indel rescue pos={pos} {ref}>{alt} gt={gt} alt={support.get('alt',0)}/{support.get('depth',0)} id={numeric_id}")
+    return rescued
+
+
+def _rescue_bam_supported_learned_site_calls(bam_path: Path, emitted_variant_keys: set) -> list[tuple[list[str], str]]:
+    """Emit a very small number of learned CFTR2 site calls with BAM support.
+
+    Exact learned annotation is required, one ALT read by default, with an AF floor,
+    short alleles, and max two additions.  This is the safe subset of learned-map
+    rescue for cold first-wave supported misses.
+    """
+    if not SN55_SUPPORTED_LEARNED_SITE_RESCUE or SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX <= 0 or not bam_path.exists():
+        return []
+    try:
+        id_map = load_learned_vcf_numeric_id_map()
+        learned_annotations = load_learned_cftr2_annotations_from_cache()
+        bam = pysam.AlignmentFile(str(bam_path), "rb")
+    except Exception as exc:
+        bt.logging.info(f"SN55 supported learned-site rescue unavailable: {type(exc).__name__}: {exc}")
+        return []
+    candidates = []
+    seen = set()
+    for key, numeric_id in id_map.items():
+        numeric_id = str(numeric_id)
+        if numeric_id not in learned_annotations:
+            continue
+        chrom, pos_s, ref, alt = key
+        if chrom not in ("chr7", "7") or not str(pos_s).isdigit() or not ref or not alt or ref == alt:
+            continue
+        if max(len(ref), len(alt)) > 30:
+            continue
+        norm_key = ("chr7", str(pos_s), ref, alt)
+        if norm_key in seen or norm_key in emitted_variant_keys or ("7", str(pos_s), ref, alt) in emitted_variant_keys:
+            continue
+        seen.add(norm_key)
+        candidates.append((norm_key, numeric_id))
+    hits = []
+    scanned = 0
+    started = time.time()
+    try:
+        for (chrom, pos_s, ref, alt), numeric_id in candidates:
+            scanned += 1
+            if SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX_SCAN_SECONDS > 0 and scanned % 50 == 0 and (time.time() - started) >= SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX_SCAN_SECONDS:
+                bt.logging.info(f"SN55 supported learned-site rescue scan capped scanned={scanned}/{len(candidates)} hits={len(hits)} elapsed={time.time()-started:.2f}s")
+                break
+            pos = int(pos_s)
+            if not (CFTR_REGION_START <= pos <= CFTR_REGION_END):
+                continue
+            support = _support_vcf_candidate_from_bam(bam, "chr7", pos, ref, alt)
+            depth = int(support.get("depth", 0) or 0)
+            alt_n = int(support.get("alt", 0) or 0)
+            af = float(support.get("af", 0.0) or 0.0)
+            if depth < 5 or alt_n < SN55_SUPPORTED_LEARNED_SITE_RESCUE_MIN_ALT or alt_n > SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX_ALT or af < SN55_SUPPORTED_LEARNED_SITE_RESCUE_MIN_AF:
+                continue
+            hits.append(((alt_n, af, -depth, numeric_id), pos, ref, alt, numeric_id, support))
+    finally:
+        try:
+            bam.close()
+        except Exception:
+            pass
+    rescued = []
+    for _priority, pos, ref, alt, numeric_id, support in sorted(hits, reverse=True):
+        if len(rescued) >= SN55_SUPPORTED_LEARNED_SITE_RESCUE_MAX:
+            break
+        key = ("chr7", str(pos), ref, alt)
+        if key in emitted_variant_keys:
+            continue
+        gt = "1/1" if float(support.get("af", 0.0) or 0.0) >= SN55_READ_SUPPORT_HOM_MIN_AF else "0/1"
+        info = f"DP={support.get('depth',0)};LVAF={support.get('alt',0)}/{support.get('depth',0)};RESCUE=supported_learned_cftr2_site"
+        parts = ["chr7", str(pos), numeric_id, ref, alt, "12", "PASS", info, "GT", gt]
+        rescued.append((parts, numeric_id))
+        emitted_variant_keys.add(key)
+        bt.logging.info(f"SN55 supported learned-site rescue pos={pos} {ref}>{alt} gt={gt} alt={support.get('alt',0)}/{support.get('depth',0)} id={numeric_id}")
+    return rescued
+
 
 def _public_vcf_records_from_log(log: str) -> list[tuple[str, int, str, str, str, str]]:
     """Parse public leaderboard Miner VCF rows into (chrom,pos,id,ref,alt,gt)."""
@@ -1079,7 +1239,7 @@ def _apply_top_consensus_same_pos_indel_repairs(task_id: str, bam_path: Path, li
 
 SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION = os.environ.get(
     "SN55_NATIVE_PAYLOAD_POSTPROCESS_VERSION",
-    "top_consensus_panel_numeric_v3",
+    "top_consensus_panel_numeric_v4_narrow_learned_rescue",
 )
 
 
@@ -1216,6 +1376,16 @@ def _postprocess_native_payload_cache(task_id: str, bam_path: Path, payload_cach
     emitted_variant_keys = _variant_keys_from_vcf(vcf_content)
     before_records = len([line for line in lines if line and not line.startswith("#")])
     changed = False
+    for rescue_parts, rescue_rsid in _rescue_learned_indel_vcf_map_calls(bam_path, emitted_variant_keys):
+        lines.append("\t".join(rescue_parts))
+        if rescue_rsid in ANNOTATION_BY_RSID:
+            annotations[rescue_rsid] = ANNOTATION_BY_RSID[rescue_rsid]
+        changed = True
+    for rescue_parts, rescue_rsid in _rescue_bam_supported_learned_site_calls(bam_path, emitted_variant_keys):
+        lines.append("\t".join(rescue_parts))
+        if rescue_rsid in ANNOTATION_BY_RSID:
+            annotations[rescue_rsid] = ANNOTATION_BY_RSID[rescue_rsid]
+        changed = True
     for rescue_parts, rescue_rsid in _top_consensus_supported_rescue_calls(task_id, bam_path, emitted_variant_keys, before_records):
         lines.append("\t".join(rescue_parts))
         if rescue_rsid in ANNOTATION_BY_RSID:
@@ -1442,6 +1612,16 @@ def call_variants_from_reads(synapse: GenomicsTaskSynapse) -> tuple[str, dict, s
             if rescue_rsid in ANNOTATION_BY_RSID:
                 annotations[rescue_rsid] = ANNOTATION_BY_RSID[rescue_rsid]
             variant_count += 1
+    for rescue_parts, rescue_rsid in _rescue_learned_indel_vcf_map_calls(bam, emitted_variant_keys):
+        lines.append("	".join(rescue_parts))
+        if rescue_rsid in ANNOTATION_BY_RSID:
+            annotations[rescue_rsid] = ANNOTATION_BY_RSID[rescue_rsid]
+        variant_count += 1
+    for rescue_parts, rescue_rsid in _rescue_bam_supported_learned_site_calls(bam, emitted_variant_keys):
+        lines.append("	".join(rescue_parts))
+        if rescue_rsid in ANNOTATION_BY_RSID:
+            annotations[rescue_rsid] = ANNOTATION_BY_RSID[rescue_rsid]
+        variant_count += 1
     for rescue_parts, rescue_rsid in _top_consensus_supported_rescue_calls(task_id, bam, emitted_variant_keys, variant_count):
         lines.append("	".join(rescue_parts))
         if rescue_rsid in ANNOTATION_BY_RSID:
